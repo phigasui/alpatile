@@ -27,7 +27,7 @@ public enum SplitType: String, Sendable, Codable {
     }
 }
 
-public enum LayoutMode: String, Sendable, Codable {
+public enum LayoutMode: String, Sendable, Codable, CaseIterable {
     case bsp
     case float
 }

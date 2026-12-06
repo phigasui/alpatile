@@ -11,38 +11,65 @@ struct SocketProtocolTests {
         return (fds[0], fds[1])
     }
 
-    private func makeTempSocketPath() throws -> (dir: URL, path: String) {
-        // Keep the path under the sockaddr_un.sun_path limit.
+    private func makeTempSocketPath(fileName: String = "s.sock") throws -> (dir: URL, path: String) {
+        // Keep path well under macOS sockaddr_un.sun_path limit (103 bytes).
         let shortID = String(UUID().uuidString.prefix(8))
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("at-sock-\(shortID)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return (dir, dir.appendingPathComponent("s.sock").path)
+        return (dir, dir.appendingPathComponent(fileName).path)
     }
 
-    private func startServer(path: String, handler: @escaping @Sendable (Int32) -> Void) -> Int32 {
+    /// Starts a one-shot AF_UNIX server at `path`, runs `handler` with the accepted client fd, then closes it.
+    /// The socket is already listening when this returns, so a client may connect immediately.
+    private func startServer(
+        path: String,
+        handler: @escaping @Sendable (Int32) -> Void
+    ) throws -> (listenFd: Int32, done: DispatchSemaphore) {
         let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        withUnsafeMutablePointer(to: &addr.sun_path) { p in
-            let ptr = UnsafeMutableRawPointer(p).assumingMemoryBound(to: UInt8.self)
-            for i in 0..<bytes.count { ptr[i] = bytes[i] }
-            ptr[bytes.count] = 0
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        _ = withUnsafePointer(to: &addr) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(serverFd, $0, len) }
-        }
-        _ = listen(serverFd, 4)
-        DispatchQueue.global().async {
-            let clientFd = accept(serverFd, nil, nil)
-            if clientFd >= 0 {
-                handler(clientFd)
-                close(clientFd)
+        try #require(serverFd >= 0)
+        var listening = false
+        defer {
+            if !listening {
+                close(serverFd)
             }
         }
-        return serverFd
+
+        var addr = try SocketProtocol.makeAddr(path: path)
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bindRes = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(serverFd, $0, len) }
+        }
+        try #require(bindRes == 0)
+        try #require(listen(serverFd, 4) == 0)
+        listening = true
+
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { done.signal() }
+            let clientFd = accept(serverFd, nil, nil)
+            if clientFd >= 0 {
+                defer { close(clientFd) }
+                handler(clientFd)
+            }
+        }
+        return (serverFd, done)
+    }
+
+    /// Starts a one-shot AF_UNIX server at `path` that reads one request, replies with `response`, then closes.
+    private func startResponseServer(
+        path: String,
+        response: String
+    ) throws -> (listenFd: Int32, received: LockedBox<String>, done: DispatchSemaphore) {
+        let received = LockedBox("")
+        let server = try startServer(path: path) { clientFd in
+            SocketProtocol.configureConnection(fd: clientFd, receiveTimeoutSeconds: 1)
+            if case .data(let req) = SocketProtocol.readRequest(fd: clientFd) {
+                received.value = String(decoding: req, as: UTF8.self)
+            }
+            _ = SocketProtocol.writeAll(fd: clientFd, data: Array(response.utf8))
+        }
+        return (server.listenFd, received, server.done)
     }
 
     @Test func writeAllWritesEverythingAcrossShortWrites() throws {
@@ -66,7 +93,7 @@ struct SocketProtocolTests {
 
         #expect(SocketProtocol.writeAll(fd: a, data: payload))
         shutdown(a, SHUT_WR)
-        done.wait()
+        #expect(done.wait(timeout: .now() + 5) == .success, "reader did not finish")
         #expect(received.value == payload.count)
     }
 
@@ -122,16 +149,86 @@ struct SocketProtocolTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let big = "OK " + String(repeating: "x", count: 500_000)
-        let serverFd = startServer(path: path) { clientFd in
+        let server = try startServer(path: path) { clientFd in
             SocketProtocol.configureConnection(fd: clientFd, receiveTimeoutSeconds: 1)
             guard case .data(let req) = SocketProtocol.readRequest(fd: clientFd), !req.isEmpty else { return }
             _ = SocketProtocol.writeAll(fd: clientFd, data: Array((big + "\n").utf8))
         }
-        defer { close(serverFd) }
+        defer { shutdown(server.listenFd, SHUT_RDWR); close(server.listenFd) }
 
         let result = SocketProtocol.sendClientCommand("query windows", path: path)
+        #expect(server.done.wait(timeout: .now() + 5) == .success, "fake server did not finish")
         #expect(result.success)
         #expect(result.message == big)
+    }
+
+    @Test func makeAddrRejectsEmptyAndTooLongPaths() {
+        #expect(throws: SocketPathError.self) { try SocketProtocol.makeAddr(path: "") }
+
+        let tooLong = String(repeating: "a", count: SocketProtocol.maxSocketPathUTF8Bytes + 1)
+        #expect(throws: SocketPathError.self) { try SocketProtocol.makeAddr(path: tooLong) }
+
+        let maxLen = String(repeating: "a", count: SocketProtocol.maxSocketPathUTF8Bytes)
+        #expect(throws: Never.self) { try SocketProtocol.makeAddr(path: maxLen) }
+    }
+
+    @Test func makeAddrFillsFamilyAndNulTerminatedPath() throws {
+        let addr = try SocketProtocol.makeAddr(path: "/tmp/x.sock")
+        #expect(addr.sun_family == sa_family_t(AF_UNIX))
+        var sunPath = addr.sun_path
+        let capacity = MemoryLayout.size(ofValue: sunPath)
+        let stored = withUnsafePointer(to: &sunPath) {
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) {
+                String(cString: $0)
+            }
+        }
+        #expect(stored == "/tmp/x.sock")
+    }
+
+    @Test func sendClientCommandReportsSuccessForOKResponse() throws {
+        let (dir, path) = try makeTempSocketPath()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try startResponseServer(path: path, response: "OK pong\n")
+        defer { shutdown(server.listenFd, SHUT_RDWR); close(server.listenFd) }
+
+        let result = SocketProtocol.sendClientCommand("ping", path: path)
+        #expect(server.done.wait(timeout: .now() + 5) == .success, "fake server did not finish")
+
+        #expect(result.success)
+        #expect(result.message == "OK pong")
+        #expect(server.received.value == "ping\n")
+    }
+
+    @Test func sendClientCommandReportsFailureForErrorResponse() throws {
+        let (dir, path) = try makeTempSocketPath()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try startResponseServer(path: path, response: "ERROR: nope\n")
+        defer { shutdown(server.listenFd, SHUT_RDWR); close(server.listenFd) }
+
+        let result = SocketProtocol.sendClientCommand("window --maximize\n", path: path)
+        #expect(server.done.wait(timeout: .now() + 5) == .success, "fake server did not finish")
+
+        #expect(!result.success)
+        #expect(result.message == "ERROR: nope")
+        // A trailing newline in the input must not be doubled.
+        #expect(server.received.value == "window --maximize\n")
+    }
+
+    @Test func sendClientCommandFailsWhenNoDaemonListening() throws {
+        let (dir, path) = try makeTempSocketPath(fileName: "missing.sock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let result = SocketProtocol.sendClientCommand("ping", path: path)
+        #expect(!result.success)
+        #expect(result.message.contains("Could not connect"))
+    }
+
+    @Test func sendClientCommandRejectsInvalidPath() {
+        let result = SocketProtocol.sendClientCommand("ping", path: "")
+        #expect(!result.success)
+        #expect(result.message.contains("must not be empty"))
     }
 }
 
