@@ -66,21 +66,14 @@ guard serverFd >= 0 else {
     exit(1)
 }
 
-var addr = sockaddr_un()
-addr.sun_family = sa_family_t(AF_UNIX)
-let pathBytes = Array(socketPath.utf8)
-guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+var addr: sockaddr_un
+do {
+    addr = try SocketProtocol.makeAddr(path: socketPath)
+} catch {
     close(serverFd)
     daemonLock.release(removeSocket: false)
-    writeStderr("[alpatiled] ERROR: Socket path is too long: \(socketPath)")
+    writeStderr("[alpatiled] ERROR: \(error)")
     exit(1)
-}
-withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
-    let ptr = UnsafeMutableRawPointer(sunPathPtr).assumingMemoryBound(to: UInt8.self)
-    for i in 0..<pathBytes.count {
-        ptr[i] = pathBytes[i]
-    }
-    ptr[pathBytes.count] = 0
 }
 
 let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
