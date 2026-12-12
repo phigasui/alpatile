@@ -84,17 +84,29 @@ withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
 }
 
 let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+// Create the socket file owner-only from the start (no window where it is group/world accessible).
+let previousUmask = umask(0o077)
 let bindRes = withUnsafePointer(to: &addr) { ptr in
     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockAddrPtr in
         bind(serverFd, sockAddrPtr, addrLen)
     }
 }
+let bindErr = errno
+umask(previousUmask)
 
 guard bindRes == 0 else {
-    let err = errno
     close(serverFd)
     daemonLock.release(removeSocket: false)
-    writeStderr("[alpatiled] ERROR: Failed to bind socket at \(socketPath): \(String(cString: strerror(err)))")
+    writeStderr("[alpatiled] ERROR: Failed to bind socket at \(socketPath): \(String(cString: strerror(bindErr)))")
+    exit(1)
+}
+
+guard chmod(socketPath, 0o600) == 0 else {
+    let err = errno
+    close(serverFd)
+    unlink(socketPath)
+    daemonLock.release(removeSocket: false)
+    writeStderr("[alpatiled] ERROR: Failed to set permissions on socket at \(socketPath): \(String(cString: strerror(err)))")
     exit(1)
 }
 
@@ -144,13 +156,20 @@ Task.detached {
             }
         }
 
-        guard clientFd >= 0 else { continue }
+        guard clientFd >= 0 else {
+            let err = errno
+            if err != EINTR && err != ECONNABORTED {
+                // e.g. EMFILE/ENFILE: back off instead of spinning.
+                usleep(100_000)
+            }
+            continue
+        }
+
+        SocketProtocol.configureConnection(fd: clientFd, receiveTimeoutSeconds: 1)
 
         Task {
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            let bytesRead = read(clientFd, &buffer, buffer.count)
-            if bytesRead > 0 {
-                let rawInput = String(decoding: buffer[0..<bytesRead], as: UTF8.self)
+            if case .data(let requestBytes) = SocketProtocol.readRequest(fd: clientFd), !requestBytes.isEmpty {
+                let rawInput = String(decoding: requestBytes, as: UTF8.self)
                 let commandLine = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 let args = commandLine.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
 
@@ -163,9 +182,7 @@ Task.detached {
                     response = output.hasSuffix("\n") ? output : output + "\n"
                 }
 
-                _ = response.utf8.withContiguousStorageIfAvailable { strBuf in
-                    write(clientFd, strBuf.baseAddress, strBuf.count)
-                }
+                _ = SocketProtocol.writeAll(fd: clientFd, data: Array(response.utf8))
             }
             close(clientFd)
         }

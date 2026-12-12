@@ -30,6 +30,65 @@ public struct SocketProtocol {
         return nil
     }
 
+    /// Maximum request size the daemon accepts (one command line).
+    public static let maxRequestBytes = 4096
+
+    /// Writes all of `data` to `fd`, retrying on EINTR and continuing after short writes.
+    /// Returns false if the peer is gone or another write error occurs.
+    public static func writeAll(fd: Int32, data: [UInt8]) -> Bool {
+        var offset = 0
+        while offset < data.count {
+            let n = data.withUnsafeBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return write(fd, base + offset, rawBuf.count - offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            offset += n
+        }
+        return true
+    }
+
+    public enum ReadRequestResult: Equatable {
+        case data([UInt8])
+        case timedOut
+        case failed
+    }
+
+    /// Reads one request from `fd`: until a read chunk contains a newline, EOF, or `maxBytes` bytes, whichever comes first.
+    /// (Like the previous single-read behaviour, bytes after the newline in the same chunk are kept.)
+    /// Relies on SO_RCVTIMEO being set on `fd`; a timeout yields `.timedOut`.
+    public static func readRequest(fd: Int32, maxBytes: Int = maxRequestBytes) -> ReadRequestResult {
+        var collected = [UInt8]()
+        var buffer = [UInt8](repeating: 0, count: maxBytes)
+        while collected.count < maxBytes {
+            let n = read(fd, &buffer, maxBytes - collected.count)
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return .timedOut }
+                return .failed
+            }
+            if n == 0 { break }
+            collected.append(contentsOf: buffer[0..<n])
+            if buffer[0..<n].contains(UInt8(ascii: "\n")) { break }
+        }
+        return .data(collected)
+    }
+
+    /// Sets receive/send timeouts and suppresses SIGPIPE for a connected socket.
+    public static func configureConnection(fd: Int32, receiveTimeoutSeconds: Int) {
+        var tv = timeval(tv_sec: receiveTimeoutSeconds, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // A client that never reads the response must not block the daemon's write forever.
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     public static func sendClientCommand(_ commandLine: String, path: String = socketPath) -> (success: Bool, message: String) {
         if let validationError = validateSocketPath(path) {
             return (false, validationError)
@@ -40,6 +99,8 @@ public struct SocketProtocol {
             return (false, "Failed to create UNIX domain socket")
         }
         defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -66,13 +127,7 @@ public struct SocketProtocol {
         }
 
         let payload = commandLine.hasSuffix("\n") ? commandLine : commandLine + "\n"
-        let payloadBytes = Array(payload.utf8)
-        let writeCount = payloadBytes.withUnsafeBytes { rawBuf -> Int in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            return write(fd, base, rawBuf.count)
-        }
-
-        guard writeCount > 0 else {
+        guard writeAll(fd: fd, data: Array(payload.utf8)) else {
             return (false, "Failed to send command to daemon")
         }
 
@@ -89,6 +144,9 @@ public struct SocketProtocol {
         }
 
         let response = String(data: responseData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if response.isEmpty {
+            return (false, "No response from alpatiled at \(path)")
+        }
         let isSuccess = response.hasPrefix("OK")
         return (isSuccess, response)
     }
