@@ -1,5 +1,11 @@
 import Foundation
 
+public struct SocketPathError: Error, Equatable, CustomStringConvertible, Sendable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var description: String { message }
+}
+
 public struct SocketProtocol {
     public static let defaultPath = "/tmp/alpatile.sock"
 
@@ -28,6 +34,26 @@ public struct SocketProtocol {
             return "Socket path is too long (\(byteCount) bytes; max \(maxSocketPathUTF8Bytes) bytes): \(path)"
         }
         return nil
+    }
+
+    /// Builds a `sockaddr_un` for `path`, throwing `SocketPathError` if the path is empty or too long.
+    public static func makeAddr(path: String) throws -> sockaddr_un {
+        if let validationError = validateSocketPath(path) {
+            throw SocketPathError(validationError)
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+
+        let pathBytes = Array(path.utf8)
+        withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
+            let ptr = UnsafeMutableRawPointer(sunPathPtr).assumingMemoryBound(to: UInt8.self)
+            for i in 0..<pathBytes.count {
+                ptr[i] = pathBytes[i]
+            }
+            ptr[pathBytes.count] = 0
+        }
+        return addr
     }
 
     /// Maximum request size the daemon accepts (one command line).
@@ -90,8 +116,11 @@ public struct SocketProtocol {
     }
 
     public static func sendClientCommand(_ commandLine: String, path: String = socketPath) -> (success: Bool, message: String) {
-        if let validationError = validateSocketPath(path) {
-            return (false, validationError)
+        var addr: sockaddr_un
+        do {
+            addr = try makeAddr(path: path)
+        } catch {
+            return (false, "\(error)")
         }
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -101,19 +130,6 @@ public struct SocketProtocol {
         defer { close(fd) }
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-
-        let pathBytes = Array(path.utf8)
-
-        withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
-            let ptr = UnsafeMutableRawPointer(sunPathPtr).assumingMemoryBound(to: UInt8.self)
-            for i in 0..<pathBytes.count {
-                ptr[i] = pathBytes[i]
-            }
-            ptr[pathBytes.count] = 0
-        }
 
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let connectRes = withUnsafePointer(to: &addr) { ptr in

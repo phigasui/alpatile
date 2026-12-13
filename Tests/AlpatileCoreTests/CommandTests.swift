@@ -97,4 +97,21 @@ struct CommandTests {
         #expect(Command.reloadConfig.serialize() == "reload")
         #expect(Command.ping.serialize() == "ping")
     }
+
+    /// `serialize()` (client) and `parse()` (daemon) are the contract between the two binaries.
+    @Test func serializeParseRoundTrip() {
+        var commands: [Command] = []
+        commands += Direction.allCases.map { Command.windowWarp($0) }
+        commands += DisplayTarget.allCases.map { Command.windowDisplay($0) }
+        commands += [.windowToggleSplit, .windowMaximize]
+        commands += [.spaceRotate(90), .spaceRotate(270), .spaceBalance]
+        commands += LayoutMode.allCases.map { Command.spaceLayout($0) }
+        commands += [.queryWindows, .queryStatus, .reloadConfig, .ping]
+        commands += [.help(Command.helpText)]
+
+        for command in commands {
+            let args = command.serialize().split(separator: " ").map(String.init)
+            #expect(Command.parse(args) == .success(command), "round trip failed for \(command)")
+        }
+    }
 }

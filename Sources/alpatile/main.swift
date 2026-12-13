@@ -4,21 +4,7 @@ import AlpatileCore
 let args = Array(CommandLine.arguments.dropFirst())
 
 guard !args.isEmpty else {
-    print("""
-    alpatile: lightweight low-flicker tiling window manager for macOS
-
-    Usage:
-      alpatile window --warp <west|south|north|east>
-      alpatile window --display <next|prev>
-      alpatile window --toggle split
-      alpatile window --maximize
-      alpatile space --rotate 90
-      alpatile space --balance
-      alpatile space --layout <bsp|float>
-      alpatile query [windows|status]
-      alpatile reload
-      alpatile ping
-    """)
+    print(Command.helpText)
     exit(1)
 }
 
