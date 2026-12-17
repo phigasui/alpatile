@@ -18,6 +18,7 @@ public actor WindowEngine {
 
     private var displays: [CGDirectDisplayID: DisplayLayouts] = [:]
     private var lastVisible: Set<WindowID> = []
+    private var displayChangeGeneration = 0
 
     public struct WindowEntry: @unchecked Sendable {
         public let id: WindowID
@@ -376,6 +377,21 @@ public actor WindowEngine {
     }
 
     // MARK: - Window sync
+
+    /// Re-syncs and re-tiles every display after a display was connected, disconnected or reconfigured.
+    ///
+    /// macOS posts several notifications per change and keeps moving windows for a moment afterwards,
+    /// so only the last notification of a burst is handled, once things have settled. The retile is
+    /// unconditional because the screen bounds can change while the set of windows stays the same.
+    public func handleDisplayChange() async {
+        displayChangeGeneration += 1
+        let generation = displayChangeGeneration
+        try? await Task.sleep(nanoseconds: 1_000_000_000) // 1s
+        guard generation == displayChangeGeneration else { return }
+
+        await scanAndSyncWindows()
+        await retile()
+    }
 
     private struct VisibleWindow {
         let id: WindowID

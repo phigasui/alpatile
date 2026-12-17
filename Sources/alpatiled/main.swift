@@ -210,7 +210,7 @@ NotificationCenter.default.addObserver(
     queue: .main
 ) { _ in
     Task {
-        await engine.scanAndSyncWindows()
+        await engine.handleDisplayChange()
     }
 }
 
@@ -219,5 +219,8 @@ Task {
     await engine.scanAndSyncWindows()
 }
 
-// Run loop
-CFRunLoopRun()
+// Run as an (invisible) NSApplication rather than a bare CFRunLoop: AppKit only refreshes
+// NSScreen and posts didChangeScreenParametersNotification while the application event loop runs.
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+app.run()
